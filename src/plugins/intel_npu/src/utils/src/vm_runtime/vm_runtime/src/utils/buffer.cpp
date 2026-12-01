@@ -246,3 +246,58 @@ const intel_npu::vm::Buffer& intel_npu::vm::BufferManager::getBuffer(intel_npu::
 size_t intel_npu::vm::BufferManager::getCurrentMemorySize() const {
     return _currentMemorySize;
 }
+
+void intel_npu::vm::BufferManager::resize(intel_npu::vm::BufferHandle handle, size_t size) {
+    if (size == 0) {
+        throw std::invalid_argument("Buffer size must be greater than 0");
+    }
+
+    auto& buffer = this->getBuffer(handle);
+    if (buffer.getOwnership() != Ownership::Owned) {
+        throw std::out_of_range("Only owned buffers can be resized");
+    }
+
+    const size_t oldSize = buffer.getSize();
+    if (size < oldSize) {
+        throw std::out_of_range("Resizing to a smaller size is not supported");
+    }
+    if (size == oldSize) {
+        return;
+    }
+    if (size > _maximumMemorySize || oldSize > _maximumMemorySize - (size - oldSize)) {
+        throw std::bad_alloc();
+    }
+
+    const auto newBlock = _allocator.allocate(size);
+    if (!newBlock) {
+        throw std::bad_alloc();
+    }
+
+    std::memcpy(newBlock.ptr, buffer.getData(), oldSize);
+
+    const ptrdiff_t oldOffsetBase = 0;
+    std::vector<BufferHandle> derived;
+    const auto derivedIt = _derivedBuffers.find(handle);
+    if (derivedIt != _derivedBuffers.end()) {
+        derived = derivedIt->second;
+    }
+
+    uint8_t* const oldData = buffer.rawData();
+    _allocator.deallocate(Block{oldData, oldSize});
+
+    buffer._data = newBlock.ptr;
+    buffer._size = newBlock.size;
+
+    for (const auto derivedHandle : derived) {
+        auto derivedItBuffer = _buffers.find(derivedHandle);
+        if (derivedItBuffer == _buffers.end()) {
+            continue;
+        }
+        auto& derivedBuffer = derivedItBuffer->second;
+        const uint8_t* oldDerivedData = derivedBuffer._data;
+        const ptrdiff_t offset = oldDerivedData - oldData;
+        derivedBuffer._data = std::next(newBlock.ptr, offset);
+    }
+
+    _currentMemorySize = _currentMemorySize - oldSize + size;
+}

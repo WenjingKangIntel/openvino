@@ -523,3 +523,50 @@ TEST_F(VirtualMachineInstructionTest, BufferCopyIntoMemRefParameterMatchesByteco
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers)
+
+TEST_F(VirtualMachineInstructionTest, BufferSubviewGrowsUndersizedSourceBacking) {
+    const auto i64 = getInt64Type();
+    constexpr int16_t kElemI64TypeIndex = 0;
+
+    constexpr int16_t kSourceReg = 0;
+    constexpr int16_t kViewReg = 1;
+    constexpr int16_t kSourceSizeReg = 2;
+    constexpr int16_t kSubviewOffsetReg = 3;
+    constexpr int16_t kSubviewSizeReg = 4;
+    constexpr int16_t kSubviewStrideReg = 5;
+    constexpr int16_t kValueReg = 6;
+    constexpr int16_t kLoadResultReg = 7;
+    constexpr int16_t kSubviewIndexReg = 8;
+
+    auto function = BytecodeBuilder::FunctionBuilder(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME,
+                                                     /*numGeneralRegisters=*/9,
+                                                     /*paramTypes=*/{},
+                                                     /*resultTypes=*/{i64},
+                                                     /*isEntrypoint=*/true)
+                            .setImm(kSourceSizeReg, /*imm=*/1)
+                            .setImm(kSubviewOffsetReg, /*imm=*/1)
+                            .setImm(kSubviewSizeReg, /*imm=*/2)
+                            .setImm(kSubviewStrideReg, /*imm=*/1)
+                            .setImm(kValueReg, /*imm=*/42)
+                            .setImm(kSubviewIndexReg, /*imm=*/1)
+                            .instruction(OpCode::BUFFER_CREATE, {kSourceReg, kElemI64TypeIndex, /*rank=*/1,
+                                                                /*shape=*/kSourceSizeReg,
+                                                                /*strides=*/kSubviewStrideReg})
+                            .instruction(OpCode::BUFFER_SUBVIEW, {kViewReg, kSourceReg, /*rank=*/1,
+                                                                  /*offsets=*/kSubviewOffsetReg,
+                                                                  /*sizes=*/kSubviewSizeReg,
+                                                                  /*strides=*/kSubviewStrideReg})
+                            .instruction(OpCode::BUFFER_STORE,
+                                         {kViewReg, kValueReg, /*rank=*/1, /*indices=*/kSubviewIndexReg})
+                            .instruction(OpCode::BUFFER_LOAD,
+                                         {/*dst=*/kLoadResultReg, kViewReg, /*rank=*/1,
+                                          /*indices=*/kSubviewIndexReg})
+                            .retv({kLoadResultReg});
+
+    const auto bytecode = BytecodeBuilder{}.addFunction(function).build();
+    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_MAIN_INFERENCE_FUNCTION_NAME), NPU_VM_SUCCESS);
+
+    std::vector<npu_vm_value> results = {intel_npu::vm::makeI64(0)};
+    ASSERT_EQ(callWithResults(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME, {}, results), NPU_VM_SUCCESS);
+    EXPECT_EQ(results.at(0).i64, 42);
+}

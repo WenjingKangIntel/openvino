@@ -171,6 +171,11 @@ public:
     // monotonic, so stale handles are not reused.
     void recycle() noexcept;
 
+    // Resizes an owned buffer in place by handle while preserving handle identity. Existing derived
+    // views are re-based onto the grown backing at their previous pointer offsets.
+    // Throws std::out_of_range if the handle is not owned or the new size is smaller.
+    void resize(BufferHandle handle, size_t size);
+
     size_t getCurrentMemorySize() const;
 };
 

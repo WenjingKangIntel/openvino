@@ -68,7 +68,7 @@ std::optional<uint64_t> intel_npu::vm::computeSubviewStartElement(const intel_np
     uint64_t startElem = 0;
     for (size_t dimIdx = 0; dimIdx < rank; ++dimIdx) {
         if (offsets.at(dimIdx) < 0 || sizes.at(dimIdx) <= 0 || strides.at(dimIdx) < 0 ||
-            srcMeta.strides.at(dimIdx) < 0 || offsets.at(dimIdx) >= srcMeta.shape.at(dimIdx)) {
+            srcMeta.strides.at(dimIdx) < 0) {
             NPU_VM_LOG_ERROR("buffer.subview invalid offsets/sizes/strides at dim {}: offset={}, size={}, stride={}, "
                              "source shape={}, source stride={}",
                              dimIdx, offsets.at(dimIdx), sizes.at(dimIdx), strides.at(dimIdx), srcMeta.shape.at(dimIdx),
@@ -83,12 +83,9 @@ std::optional<uint64_t> intel_npu::vm::computeSubviewStartElement(const intel_np
                              offsets.at(dimIdx), sizes.at(dimIdx), strides.at(dimIdx));
             return std::nullopt;
         }
-        const auto lastIndex = static_cast<uint64_t>(offsets.at(dimIdx)) + stridedExtent;
-        if (lastIndex >= static_cast<uint64_t>(srcMeta.shape.at(dimIdx))) {
-            NPU_VM_LOG_ERROR("buffer.subview exceeds source shape at dim {}: last index={}, source shape={}", dimIdx,
-                             lastIndex, srcMeta.shape.at(dimIdx));
-            return std::nullopt;
-        }
+        // Source metadata shape may be stale or differ from the backing allocation for HostCompile scratch buffers.
+        // The actual buffer bound is checked by BufferManager::createFromBuffer after this function computes the
+        // byte offset.
         const auto srcStride = static_cast<uint64_t>(srcMeta.strides.at(dimIdx));
         if (!checkedAddProduct(static_cast<uint64_t>(offsets.at(dimIdx)), srcStride, startElem)) {
             NPU_VM_LOG_ERROR("buffer.subview byte offset overflows at dim {}: offset={}, source stride={}", dimIdx,

@@ -28,6 +28,9 @@ namespace intel_npu {
 namespace {
 
 ov::Shape getInitialMemRefShape(const IODescriptor& descriptor) {
+    // VM HostCompile bytecode creates subviews over input/output MemRefs. The fallback metadata therefore
+    // must describe a maximum-shaped source buffer; using an IR or compiler minimum shape makes valid subviews
+    // fail metadata bounds validation.
     return descriptor.shapeFromCompiler.get_max_shape();
 }
 
@@ -370,8 +373,12 @@ std::vector<ov::Shape> DynamicPipeline::predict_output_shapes(
         for (size_t i = 0; i < memRefs.size(); ++i) {
             const auto& tensor = tensors.at(i);
             if (tensor != nullptr) {
-                // Use userTensor or levelzero Tensor to update memref handle
-                memRefs[i].set(get_tensor_data_ptr(tensor), 0, tensor);
+                // HostCompile bytecode uses these MemRefs as subview sources. Keep source metadata at the compiler
+                // maximum shape; tensor pointers supply the allocation, while runtime shapes are updated separately.
+                memRefs[i].setArg(get_tensor_data_ptr(tensor));
+                memRefs[i].setOffset(0);
+                memRefs[i].setSize(getInitialMemRefShape(descriptors.at(i)));
+                memRefs[i].updateStride();
             } else {
                 // If all tensors are not set, use metadata
                 memRefs[i].setArg(nullptr);

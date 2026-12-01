@@ -4,7 +4,9 @@
 
 #include "buffer.hpp"
 #include "allocator_core.hpp"
+#include "math.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -247,16 +249,36 @@ size_t intel_npu::vm::BufferManager::getCurrentMemorySize() const {
     return _currentMemorySize;
 }
 
+bool intel_npu::vm::BufferManager::findParentHandle(intel_npu::vm::BufferHandle handle,
+                                                     intel_npu::vm::BufferHandle& parentHandle) const {
+    for (const auto& entry : _derivedBuffers) {
+        const auto& children = entry.second;
+        if (std::find(children.begin(), children.end(), handle) != children.end()) {
+            parentHandle = entry.first;
+            return true;
+        }
+    }
+    return false;
+}
+
+void intel_npu::vm::BufferManager::collectDescendants(intel_npu::vm::BufferHandle handle,
+                                                      std::vector<BufferHandle>& descendants) const {
+    const auto it = _derivedBuffers.find(handle);
+    if (it == _derivedBuffers.end()) {
+        return;
+    }
+    for (const auto child : it->second) {
+        descendants.push_back(child);
+        collectDescendants(child, descendants);
+    }
+}
+
 void intel_npu::vm::BufferManager::resize(intel_npu::vm::BufferHandle handle, size_t size) {
     if (size == 0) {
         throw std::invalid_argument("Buffer size must be greater than 0");
     }
 
     auto& buffer = this->getBuffer(handle);
-    if (buffer.getOwnership() != Ownership::Owned) {
-        throw std::out_of_range("Only owned buffers can be resized");
-    }
-
     const size_t oldSize = buffer.getSize();
     if (size < oldSize) {
         throw std::out_of_range("Resizing to a smaller size is not supported");
@@ -264,6 +286,30 @@ void intel_npu::vm::BufferManager::resize(intel_npu::vm::BufferHandle handle, si
     if (size == oldSize) {
         return;
     }
+
+    if (buffer.getOwnership() != Ownership::Owned) {
+        // Derived (subview) buffer: it has no storage of its own, so growing it means widening the view onto
+        // its parent's backing, after recursively ensuring the parent (and its own ancestors, if any) has room.
+        // The recursive resize() below, once it reaches the owning allocation, rebases every transitive
+        // descendant's _data pointer (including this one), so buffer._data is already correct by the time we
+        // get here -- only this view's _size needs to grow.
+        BufferHandle parentHandle{};
+        if (!findParentHandle(handle, parentHandle)) {
+            throw std::out_of_range("Only owned or derived buffers can be resized");
+        }
+        auto& parentBuffer = this->getBuffer(parentHandle);
+        const auto offsetWithinParent = static_cast<uint64_t>(buffer.rawData() - parentBuffer.rawData());
+        uint64_t requiredParentSize = size;
+        if (!checkedAddProduct(offsetWithinParent, 1, requiredParentSize)) {
+            throw std::overflow_error("Buffer resize required size overflows");
+        }
+        if (parentBuffer.getSize() < requiredParentSize) {
+            resize(parentHandle, static_cast<size_t>(requiredParentSize));
+        }
+        buffer._size = size;
+        return;
+    }
+
     if (size > _maximumMemorySize || oldSize > _maximumMemorySize - (size - oldSize)) {
         throw std::bad_alloc();
     }
@@ -275,11 +321,8 @@ void intel_npu::vm::BufferManager::resize(intel_npu::vm::BufferHandle handle, si
 
     std::memcpy(newBlock.ptr, buffer.getData(), oldSize);
 
-    std::vector<BufferHandle> derived;
-    const auto derivedIt = _derivedBuffers.find(handle);
-    if (derivedIt != _derivedBuffers.end()) {
-        derived = derivedIt->second;
-    }
+    std::vector<BufferHandle> descendants;
+    collectDescendants(handle, descendants);
 
     uint8_t* const oldData = buffer.rawData();
     _allocator.deallocate(Block{oldData, oldSize});
@@ -287,7 +330,7 @@ void intel_npu::vm::BufferManager::resize(intel_npu::vm::BufferHandle handle, si
     buffer._data = newBlock.ptr;
     buffer._size = newBlock.size;
 
-    for (const auto derivedHandle : derived) {
+    for (const auto derivedHandle : descendants) {
         auto derivedItBuffer = _buffers.find(derivedHandle);
         if (derivedItBuffer == _buffers.end()) {
             continue;

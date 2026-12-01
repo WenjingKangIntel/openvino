@@ -570,3 +570,82 @@ TEST_F(VirtualMachineInstructionTest, BufferSubviewGrowsUndersizedSourceBacking)
     ASSERT_EQ(callWithResults(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME, {}, results), NPU_VM_SUCCESS);
     EXPECT_EQ(results.at(0).i64, 42);
 }
+
+// Same undersized-backing scenario as BufferSubviewGrowsUndersizedSourceBacking, but the subview's source handle
+// is itself a derived (non-owning) buffer.subview result rather than the owned buffer.create handle directly.
+// This matches the real failure pattern (a scf.for loop's output accumulator is a subview that is progressively
+// widened): the grow must recurse up to the owned ancestor (buf), rebase the intermediate view's (view1) data
+// pointer and widen it in place, all while preserving view1's handle identity and its previously-stored contents.
+TEST_F(VirtualMachineInstructionTest, BufferSubviewGrowsUndersizedDerivedSourceBacking) {
+    const auto i64 = getInt64Type();
+    constexpr int16_t kElemI64TypeIndex = 0;
+
+    constexpr int16_t kBufReg = 0;
+    constexpr int16_t kView1Reg = 1;
+    constexpr int16_t kView2Reg = 2;
+    constexpr int16_t kBufSizeReg = 3;
+    constexpr int16_t kStrideReg = 4;
+    constexpr int16_t kView1OffsetReg = 5;
+    constexpr int16_t kView1SizeReg = 6;
+    constexpr int16_t kView1ValueReg = 7;
+    constexpr int16_t kIndex0Reg = 8;
+    constexpr int16_t kView2OffsetReg = 9;
+    constexpr int16_t kView2SizeReg = 10;
+    constexpr int16_t kView2ValueReg = 11;
+    constexpr int16_t kView2IndexReg = 12;
+    constexpr int16_t kLoadView1ResultReg = 13;
+    constexpr int16_t kLoadView2ResultReg = 14;
+
+    auto function = BytecodeBuilder::FunctionBuilder(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME,
+                                                     /*numGeneralRegisters=*/15,
+                                                     /*paramTypes=*/{},
+                                                     /*resultTypes=*/{i64, i64},
+                                                     /*isEntrypoint=*/true)
+                            .setImm(kBufSizeReg, /*imm=*/1)
+                            .setImm(kStrideReg, /*imm=*/1)
+                            .setImm(kView1OffsetReg, /*imm=*/0)
+                            .setImm(kView1SizeReg, /*imm=*/1)
+                            .setImm(kView1ValueReg, /*imm=*/100)
+                            .setImm(kIndex0Reg, /*imm=*/0)
+                            .setImm(kView2OffsetReg, /*imm=*/1)
+                            .setImm(kView2SizeReg, /*imm=*/2)
+                            .setImm(kView2ValueReg, /*imm=*/42)
+                            .setImm(kView2IndexReg, /*imm=*/1)
+                            // buf = owned int64_t[1]
+                            .instruction(OpCode::BUFFER_CREATE, {kBufReg, kElemI64TypeIndex, /*rank=*/1,
+                                                                 /*shape=*/kBufSizeReg,
+                                                                 /*strides=*/kStrideReg})
+                            // view1 = buf[0:1], a derived (non-owning) handle exactly matching buf's current size
+                            .instruction(OpCode::BUFFER_SUBVIEW, {kView1Reg, kBufReg, /*rank=*/1,
+                                                                  /*offsets=*/kView1OffsetReg,
+                                                                  /*sizes=*/kView1SizeReg,
+                                                                  /*strides=*/kStrideReg})
+                            .instruction(OpCode::BUFFER_STORE,
+                                         {kView1Reg, kView1ValueReg, /*rank=*/1, /*indices=*/kIndex0Reg})
+                            // view2 = view1[1:3]: exceeds view1's current 1-element backing, forcing view1 (a
+                            // derived handle) to grow, which must recurse to widen its owned ancestor (buf).
+                            .instruction(OpCode::BUFFER_SUBVIEW, {kView2Reg, kView1Reg, /*rank=*/1,
+                                                                  /*offsets=*/kView2OffsetReg,
+                                                                  /*sizes=*/kView2SizeReg,
+                                                                  /*strides=*/kStrideReg})
+                            .instruction(OpCode::BUFFER_STORE,
+                                         {kView2Reg, kView2ValueReg, /*rank=*/1, /*indices=*/kView2IndexReg})
+                            .instruction(OpCode::BUFFER_LOAD,
+                                         {/*dst=*/kLoadView2ResultReg, kView2Reg, /*rank=*/1,
+                                          /*indices=*/kView2IndexReg})
+                            // Reading back through view1's original handle confirms the grow preserved its
+                            // previously-stored contents rather than losing them in a mint-new-handle copy.
+                            .instruction(OpCode::BUFFER_LOAD,
+                                         {/*dst=*/kLoadView1ResultReg, kView1Reg, /*rank=*/1,
+                                          /*indices=*/kIndex0Reg})
+                            .retv({kLoadView1ResultReg, kLoadView2ResultReg});
+
+    const auto bytecode = BytecodeBuilder{}.addFunction(function).build();
+    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_MAIN_INFERENCE_FUNCTION_NAME), NPU_VM_SUCCESS);
+
+    std::vector<npu_vm_value> results = {intel_npu::vm::makeI64(0), intel_npu::vm::makeI64(0)};
+    ASSERT_EQ(callWithResults(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME, {}, results), NPU_VM_SUCCESS);
+    EXPECT_EQ(results.at(0).i64, 100);
+    EXPECT_EQ(results.at(1).i64, 42);
+}
+

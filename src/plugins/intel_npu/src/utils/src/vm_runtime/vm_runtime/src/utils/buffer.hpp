@@ -114,6 +114,14 @@ class NPU_VM_EXPORT BufferManager {
     // derived views) are left untouched. Does not modify the buffer maps or the budget; callers do that.
     void deallocateOwnedBuffers() noexcept;
 
+    // Finds the handle `handle` was directly created from via createFromBuffer, if any. Returns false (and
+    // leaves parentHandle unmodified) for buffers with no recorded parent, e.g. owned buffers or external
+    // (createFromMemory) buffers.
+    bool findParentHandle(BufferHandle handle, BufferHandle& parentHandle) const;
+
+    // Appends every handle (at any nesting depth) derived from `handle` via createFromBuffer into `descendants`.
+    void collectDescendants(BufferHandle handle, std::vector<BufferHandle>& descendants) const;
+
 public:
     // Create a buffer manager, which manages the creation, deletion and access for buffers
     // The buffer manager keeps track of the total allocated memory size, and does not allow creation of new buffers if
@@ -171,9 +179,12 @@ public:
     // monotonic, so stale handles are not reused.
     void recycle() noexcept;
 
-    // Resizes an owned buffer in place by handle while preserving handle identity. Existing derived
-    // views are re-based onto the grown backing at their previous pointer offsets.
-    // Throws std::out_of_range if the handle is not owned or the new size is smaller.
+    // Grows a buffer in place by handle while preserving handle identity, for either an owned buffer or a
+    // derived (createFromBuffer) view onto one. Owned buffers are reallocated and every transitive descendant
+    // view is re-based onto the new backing; a derived view is simply widened after its nearest owned ancestor
+    // is (recursively) grown enough to cover it.
+    // Throws std::out_of_range if the handle has no owned ancestor (e.g. external memory) or the new size is
+    // smaller than the current size.
     void resize(BufferHandle handle, size_t size);
 
     size_t getCurrentMemorySize() const;

@@ -2383,6 +2383,8 @@ void VMEngine::execute(CallFrame entryFrame) {
                 // The grow must preserve srcHandle's identity (resize in place) rather than mint a new handle:
                 // srcReg may be a loop-carried register (e.g. an accumulator read back after a scf.for loop), and
                 // minting a new handle here would leave that register pointing at the old, now-undersized buffer.
+                // BufferManager::resize() supports both owned buffers and derived (subview) handles: for a
+                // derived handle it recursively grows the nearest owned ancestor and widens the view in place.
                 auto& subviewSourceBuffer = bufferManager.getBuffer(srcHandle);
                 if (byteOffset > subviewSourceBuffer.getSize() || *byteSize > subviewSourceBuffer.getSize() - byteOffset) {
                     const uint64_t requiredSize = byteOffset + *byteSize;
@@ -2390,15 +2392,6 @@ void VMEngine::execute(CallFrame entryFrame) {
                         NPU_VM_LOG_ERROR("buffer.subview grown source size overflows: byteOffset={}, byteSize={}",
                                          byteOffset,
                                          *byteSize);
-                        _state.setExecState(ExecState::Halted);
-                        break;
-                    }
-                    if (subviewSourceBuffer.getOwnership() != Ownership::Owned) {
-                        NPU_VM_LOG_ERROR("buffer.subview cannot grow derived (non-owning) source handle {}: "
-                                         "required size={}, current size={}",
-                                         srcHandle,
-                                         requiredSize,
-                                         subviewSourceBuffer.getSize());
                         _state.setExecState(ExecState::Halted);
                         break;
                     }

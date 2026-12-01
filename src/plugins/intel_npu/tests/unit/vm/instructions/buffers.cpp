@@ -649,3 +649,133 @@ TEST_F(VirtualMachineInstructionTest, BufferSubviewGrowsUndersizedDerivedSourceB
     EXPECT_EQ(results.at(1).i64, 42);
 }
 
+// A memref parameter's backing buffer is external (foreign) memory registered via createFromMemory: it has no
+// VM-owned ancestor, so buffer.subview cannot grow it in place like an owned buffer.create handle. Instead it
+// mints a new VM-owned handle, copies the existing bytes in, and repoints the SOURCE register itself (not just the
+// subview's own destination register) so every later use of that value -- including a second, independent
+// buffer.subview over the same register -- observes the grown handle rather than the stale, undersized external
+// one. This matters because VM registers are the only way later bytecode can discover that a handle changed: a
+// loop-carried or repeatedly-read source register must see the grown handle on every subsequent use, not just the
+// specific instruction that triggered the growth.
+//
+// This test deliberately allocates the output memref's real backing storage smaller (1 element) than what the
+// bytecode below subviews out of it (3 elements), forcing growth, then takes a second, overlapping subview over the
+// very same source register. If the register had not been repointed after the first growth, the second subview
+// would regrow from the still-undersized, still-zeroed external buffer and silently lose the value written through
+// the first subview's view.
+TEST_F(VirtualMachineInstructionTest, BufferSubviewGrowsExternalMemrefAndRepointsSourceRegister) {
+    const auto i64 = getInt64Type();
+
+    constexpr int16_t kElemI64TypeIndex = 0;
+    constexpr int64_t kGrownSize = 3;
+    constexpr int64_t kStoredValue = 99;
+    constexpr int16_t kNumGeneralRegisters = 16;
+    // Both the memref under test and the readback memref are output parameters, bound in pOutputs order.
+    constexpr int16_t kGrowParamReg = kNumGeneralRegisters - 2;
+    constexpr int16_t kResultParamReg = kNumGeneralRegisters - 1;
+
+    constexpr int16_t kScratchReg = 0;
+    constexpr int16_t kScratchShapeReg = 1;
+    constexpr int16_t kScratchStrideReg = 2;
+    constexpr int16_t kOffsetReg = 3;
+    constexpr int16_t kSizeReg = 4;
+    constexpr int16_t kStrideReg = 5;
+    constexpr int16_t kView1Reg = 6;
+    constexpr int16_t kValueReg = 7;
+    constexpr int16_t kStoreIndexReg = 8;
+    constexpr int16_t kView2Reg = 9;
+    constexpr int16_t kLoadedReg = 10;
+    constexpr int16_t kScratchIndexReg = 11;
+
+    intel_npu::vm::BufferType bufferType{};
+    bufferType.dataTypeIndex = kElemI64TypeIndex;
+    bufferType.rank = 1;
+    bufferType.shape = {1};
+    bufferType.strides = {1};
+
+    // addFunction interns a function's parameter types, then its result types, then its function type, in the order
+    // functions are added. Neither parameter type of the entrypoint below is a plain i64, so without this leading
+    // helper kElemI64TypeIndex would not actually name i64 in the bytecode's type table (see
+    // BufferCopyIntoMemRefParameterMatchesBytecodeBuiltDescriptor for the same reasoning).
+    auto elemTypeHolder = BytecodeBuilder::FunctionBuilder("elem_type_holder", /*numGeneralRegisters=*/1,
+                                                           /*paramTypes=*/{i64},
+                                                           /*resultTypes=*/{},
+                                                           /*isEntrypoint=*/false)
+                                  .ret();
+
+    auto function = BytecodeBuilder::FunctionBuilder(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME,
+                                                     /*numGeneralRegisters=*/kNumGeneralRegisters,
+                                                     /*paramTypes=*/{intel_npu::vm::Type{bufferType},
+                                                                    intel_npu::vm::Type{bufferType}},
+                                                     /*resultTypes=*/{},
+                                                     /*isEntrypoint=*/true)
+                            .setImm(kScratchShapeReg, /*imm=*/1)
+                            .setImm(kScratchStrideReg, /*imm=*/1)
+                            .setImm(kOffsetReg, /*imm=*/0)
+                            .setImm(kSizeReg, /*imm=*/kGrownSize)
+                            .setImm(kStrideReg, /*imm=*/1)
+                            .setImm(kValueReg, /*imm=*/kStoredValue)
+                            .setImm(kStoreIndexReg, /*imm=*/2)
+                            .setImm(kScratchIndexReg, /*imm=*/0)
+                            // Scratch owned buffer used to stage the final loaded value for host-visible readback
+                            // via buffer.copy, independent of the (now internally-grown) memref under test.
+                            .instruction(OpCode::BUFFER_CREATE, {kScratchReg, kElemI64TypeIndex, /*rank=*/1,
+                                                                 /*shape=*/kScratchShapeReg,
+                                                                 /*strides=*/kScratchStrideReg})
+                            // Requests the full [0, 3) range of a memref whose real backing is only 1 element:
+                            // forces growth. Must mint a new handle and repoint kGrowParamReg to it.
+                            .instruction(OpCode::BUFFER_SUBVIEW, {kView1Reg, kGrowParamReg, /*rank=*/1,
+                                                                  /*offsets=*/kOffsetReg,
+                                                                  /*sizes=*/kSizeReg,
+                                                                  /*strides=*/kStrideReg})
+                            .instruction(OpCode::BUFFER_STORE,
+                                         {kView1Reg, kValueReg, /*rank=*/1, /*indices=*/kStoreIndexReg})
+                            // Same source register, same full range: must observe the already-grown handle and not
+                            // regrow (which would otherwise discard the value stored above).
+                            .instruction(OpCode::BUFFER_SUBVIEW, {kView2Reg, kGrowParamReg, /*rank=*/1,
+                                                                  /*offsets=*/kOffsetReg,
+                                                                  /*sizes=*/kSizeReg,
+                                                                  /*strides=*/kStrideReg})
+                            .instruction(OpCode::BUFFER_LOAD,
+                                         {/*dst=*/kLoadedReg, kView2Reg, /*rank=*/1, /*indices=*/kStoreIndexReg})
+                            .instruction(OpCode::BUFFER_STORE,
+                                         {kScratchReg, kLoadedReg, /*rank=*/1, /*indices=*/kScratchIndexReg})
+                            .instruction(OpCode::BUFFER_COPY, {/*dst=*/kResultParamReg, /*src=*/kScratchReg})
+                            .ret();
+
+    const auto bytecode = BytecodeBuilder{}.addFunction(elemTypeHolder).addFunction(function).build();
+    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_MAIN_INFERENCE_FUNCTION_NAME), NPU_VM_SUCCESS);
+
+    // Deliberately undersized: this memref's real backing only has room for 1 element, but the bytecode above
+    // subviews a 3-element range out of it.
+    std::vector<int64_t> grow(1, 0);
+    std::vector<int64_t> growSizes = {1};
+    std::vector<int64_t> growStrides = {1};
+
+    std::vector<int64_t> result(1, 0);
+    std::vector<int64_t> resultSizes = {1};
+    std::vector<int64_t> resultStrides = {1};
+
+    npu_vm_runtime_mem_ref_handle_t growMemRef = nullptr;
+    npu_vm_runtime_mem_ref_handle_t resultMemRef = nullptr;
+    ASSERT_EQ(npuVMRuntimeCreateMemRef(/*dimsCount=*/1, &growMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    ASSERT_EQ(npuVMRuntimeCreateMemRef(/*dimsCount=*/1, &resultMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    ASSERT_EQ(npuVMRuntimeSetMemRef(growMemRef, grow.data(), grow.data(), /*offset=*/0, growSizes.data(),
+                                    growStrides.data(), /*dimsCount=*/1),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    ASSERT_EQ(npuVMRuntimeSetMemRef(resultMemRef, result.data(), result.data(), /*offset=*/0, resultSizes.data(),
+                                    resultStrides.data(), /*dimsCount=*/1),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+
+    std::vector<npu_vm_runtime_mem_ref_handle_t> outputs = {growMemRef, resultMemRef};
+    npu_vm_runtime_execute_params_t params{};
+    params.pOutputs = outputs.data();
+    params.numOfOutputs = static_cast<uint32_t>(outputs.size());
+
+    EXPECT_EQ(npu_vm_infer(engine, &params), NPU_VM_SUCCESS);
+    EXPECT_EQ(result.at(0), kStoredValue);
+
+    EXPECT_EQ(npuVMRuntimeDestroyMemRef(growMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(npuVMRuntimeDestroyMemRef(resultMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
+}
+

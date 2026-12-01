@@ -2380,11 +2380,18 @@ void VMEngine::execute(CallFrame entryFrame) {
                 // (preserving existing bytes) rather than failing, since the metadata shape at allocation time is
                 // not a hard bound for these scratch buffers.
                 //
-                // The grow must preserve srcHandle's identity (resize in place) rather than mint a new handle:
-                // srcReg may be a loop-carried register (e.g. an accumulator read back after a scf.for loop), and
-                // minting a new handle here would leave that register pointing at the old, now-undersized buffer.
-                // BufferManager::resize() supports both owned buffers and derived (subview) handles: for a
-                // derived handle it recursively grows the nearest owned ancestor and widens the view in place.
+                // Prefer growing srcHandle in place (preserving its identity) over minting a new handle: srcReg
+                // may be a loop-carried register (e.g. an accumulator read back after a scf.for loop), and a new
+                // handle that only updates dstReg would leave that register pointing at the old, undersized
+                // buffer. BufferManager::resize() does this for owned buffers and buffers derived from one.
+                //
+                // That in-place growth is impossible when the source is external/foreign memory with no VM-owned
+                // ancestor (e.g. a user-supplied input/output tensor registered via createFromMemory): there is no
+                // backing allocation we can reallocate. In that case, fall back to minting a new VM-owned handle,
+                // copying the existing bytes in, and repointing srcReg itself (not just dstReg) so every later use
+                // of the source value in this frame -- including a loop-carried re-read -- observes the grown
+                // handle instead of the stale external one.
+                auto subviewSourceHandle = srcHandle;
                 auto& subviewSourceBuffer = bufferManager.getBuffer(srcHandle);
                 if (byteOffset > subviewSourceBuffer.getSize() || *byteSize > subviewSourceBuffer.getSize() - byteOffset) {
                     const uint64_t requiredSize = byteOffset + *byteSize;
@@ -2395,19 +2402,43 @@ void VMEngine::execute(CallFrame entryFrame) {
                         _state.setExecState(ExecState::Halted);
                         break;
                     }
-                    bufferManager.resize(srcHandle, static_cast<size_t>(requiredSize));
-                    NPU_VM_LOG_WARN("buffer.subview grew source handle {} to {} bytes (byteOffset={}, viewByteSize={})",
-                                    srcHandle,
-                                    requiredSize,
-                                    byteOffset,
-                                    *byteSize);
+                    try {
+                        bufferManager.resize(srcHandle, static_cast<size_t>(requiredSize));
+                        NPU_VM_LOG_WARN(
+                                "buffer.subview grew source handle {} in place to {} bytes (byteOffset={}, "
+                                "viewByteSize={})",
+                                srcHandle,
+                                requiredSize,
+                                byteOffset,
+                                *byteSize);
+                    } catch (const std::out_of_range&) {
+                        const auto grownHandle = bufferManager.create(static_cast<size_t>(requiredSize),
+                                                                      Permission::ReadWrite,
+                                                                      /*zeroInitialized=*/true);
+                        auto& grownBuffer = bufferManager.getBuffer(grownHandle);
+                        const size_t copySize = std::min(subviewSourceBuffer.getSize(), grownBuffer.getSize());
+                        if (copySize != 0) {
+                            grownBuffer.writeData(0, subviewSourceBuffer.getData(), copySize);
+                        }
+                        bufferMetadata.emplace(grownHandle, srcIt->second);
+                        frame.setReg(srcReg, static_cast<int64_t>(grownHandle));
+                        subviewSourceHandle = grownHandle;
+                        NPU_VM_LOG_WARN(
+                                "buffer.subview grew external source handle {} by copying into new owned handle {} "
+                                "({} bytes, byteOffset={}, viewByteSize={})",
+                                srcHandle,
+                                grownHandle,
+                                requiredSize,
+                                byteOffset,
+                                *byteSize);
+                    }
                 }
-                const auto newHandle = bufferManager.createFromBuffer(srcHandle, byteOffset, *byteSize);
+                const auto newHandle = bufferManager.createFromBuffer(subviewSourceHandle, byteOffset, *byteSize);
                 bufferMetadata.emplace(newHandle, std::move(newMeta));
                 frame.setReg(dstReg, static_cast<int64_t>(newHandle));
                 NPU_VM_LOG_DEBUG("  buffer.subview -> handle {}, (source handle {}, byteOffset {}, byteSize {})",
                                  newHandle,
-                                 srcHandle,
+                                 subviewSourceHandle,
                                  byteOffset,
                                  *byteSize);
             } catch (const std::exception& e) {

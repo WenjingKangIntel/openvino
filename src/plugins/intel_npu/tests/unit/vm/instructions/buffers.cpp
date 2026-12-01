@@ -571,6 +571,56 @@ TEST_F(VirtualMachineInstructionTest, BufferSubviewGrowsUndersizedSourceBacking)
     EXPECT_EQ(results.at(0).i64, 42);
 }
 
+// Growing a subview's source backing (BufferManager::resize) is not enough on its own: bytecode may query the
+// SOURCE handle's own logical shape directly via buffer.get_dim afterwards (e.g. a scf.for loop reading back how
+// many elements are available on its output accumulator). That query must see the widened extent, not the stale
+// shape recorded at buffer.create time -- this is what previously caused "Not enough elements to backtrack"
+// assertion failures downstream in real HostCompile bytecode even though the backing growth itself succeeded.
+TEST_F(VirtualMachineInstructionTest, BufferSubviewGrowthWidensSourceHandleShapeForGetDim) {
+    const auto i64 = getInt64Type();
+    constexpr int16_t kElemI64TypeIndex = 0;
+
+    constexpr int16_t kSourceReg = 0;
+    constexpr int16_t kViewReg = 1;
+    constexpr int16_t kSourceSizeReg = 2;
+    constexpr int16_t kSubviewOffsetReg = 3;
+    constexpr int16_t kSubviewSizeReg = 4;
+    constexpr int16_t kStrideReg = 5;
+    constexpr int16_t kDimIndexReg = 6;
+    constexpr int16_t kDimResultReg = 7;
+
+    auto function = BytecodeBuilder::FunctionBuilder(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME,
+                                                     /*numGeneralRegisters=*/8,
+                                                     /*paramTypes=*/{},
+                                                     /*resultTypes=*/{i64},
+                                                     /*isEntrypoint=*/true)
+                            .setImm(kSourceSizeReg, /*imm=*/1)
+                            .setImm(kSubviewOffsetReg, /*imm=*/0)
+                            .setImm(kSubviewSizeReg, /*imm=*/3)
+                            .setImm(kStrideReg, /*imm=*/1)
+                            .setImm(kDimIndexReg, /*imm=*/0)
+                            // Source starts with a placeholder shape of 1 element.
+                            .instruction(OpCode::BUFFER_CREATE, {kSourceReg, kElemI64TypeIndex, /*rank=*/1,
+                                                                /*shape=*/kSourceSizeReg,
+                                                                /*strides=*/kStrideReg})
+                            // Requests 3 elements, exceeding the source's 1-element shape/backing: forces growth.
+                            .instruction(OpCode::BUFFER_SUBVIEW, {kViewReg, kSourceReg, /*rank=*/1,
+                                                                  /*offsets=*/kSubviewOffsetReg,
+                                                                  /*sizes=*/kSubviewSizeReg,
+                                                                  /*strides=*/kStrideReg})
+                            // Queries the ORIGINAL source handle's own shape, not the subview's.
+                            .instruction(OpCode::BUFFER_GET_DIM, {/*dst=*/kDimResultReg, kSourceReg, kDimIndexReg})
+                            .retv({kDimResultReg});
+
+    const auto bytecode = BytecodeBuilder{}.addFunction(function).build();
+    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_MAIN_INFERENCE_FUNCTION_NAME), NPU_VM_SUCCESS);
+
+    std::vector<npu_vm_value> results = {intel_npu::vm::makeI64(0)};
+    ASSERT_EQ(callWithResults(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME, {}, results), NPU_VM_SUCCESS);
+    // The source handle's shape must reflect the grown extent (3), not the original placeholder (1).
+    EXPECT_EQ(results.at(0).i64, 3);
+}
+
 // Same undersized-backing scenario as BufferSubviewGrowsUndersizedSourceBacking, but the subview's source handle
 // is itself a derived (non-owning) buffer.subview result rather than the owned buffer.create handle directly.
 // This matches the real failure pattern (a scf.for loop's output accumulator is a subview that is progressively

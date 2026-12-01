@@ -2407,6 +2407,39 @@ void VMEngine::execute(CallFrame entryFrame) {
                             requiredSize,
                             byteOffset,
                             *byteSize);
+                    // Growing the backing allocation is not enough on its own: bytecode may query srcHandle's OWN
+                    // logical shape directly (buffer.get_dim), e.g. a scf.for loop reading back how many elements
+                    // are available to "backtrack" over on its output accumulator. That query reads
+                    // bufferMetadata[srcHandle].shape, which this subview's growth otherwise never touches (only
+                    // the new subview handle below gets shape/stride metadata). Widen each dimension srcHandle
+                    // itself claims to have to at least cover this subview's requested [offset, offset+size) range,
+                    // so such a query observes the grown extent instead of the stale, undersized shape recorded at
+                    // srcHandle's creation time.
+                    bool shapeOverflow = false;
+                    for (int64_t i = 0; i < rank; ++i) {
+                        const auto dimIdx = static_cast<size_t>(i);
+                        // sizes was already std::move'd into newMeta.shape above; read the requested size back
+                        // from there rather than from the (now unspecified, typically empty) `sizes` vector.
+                        uint64_t requiredExtent = static_cast<uint64_t>(newMeta.shape.at(dimIdx));
+                        if (!checkedAddProduct(static_cast<uint64_t>(offsets.at(dimIdx)), 1, requiredExtent) ||
+                            requiredExtent > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                            NPU_VM_LOG_ERROR("buffer.subview grown source shape overflows at dim {}: offset={}, "
+                                             "size={}",
+                                             i,
+                                             offsets.at(dimIdx),
+                                             newMeta.shape.at(dimIdx));
+                            shapeOverflow = true;
+                            break;
+                        }
+                        auto& srcShapeDim = srcIt->second.shape.at(dimIdx);
+                        if (static_cast<int64_t>(requiredExtent) > srcShapeDim) {
+                            srcShapeDim = static_cast<int64_t>(requiredExtent);
+                        }
+                    }
+                    if (shapeOverflow) {
+                        _state.setExecState(ExecState::Halted);
+                        break;
+                    }
                 }
                 const auto newHandle = bufferManager.createFromBuffer(srcHandle, byteOffset, *byteSize);
                 bufferMetadata.emplace(newHandle, std::move(newMeta));

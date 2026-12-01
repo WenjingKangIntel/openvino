@@ -275,7 +275,6 @@ void intel_npu::vm::BufferManager::resize(intel_npu::vm::BufferHandle handle, si
 
     std::memcpy(newBlock.ptr, buffer.getData(), oldSize);
 
-    const ptrdiff_t oldOffsetBase = 0;
     std::vector<BufferHandle> derived;
     const auto derivedIt = _derivedBuffers.find(handle);
     if (derivedIt != _derivedBuffers.end()) {

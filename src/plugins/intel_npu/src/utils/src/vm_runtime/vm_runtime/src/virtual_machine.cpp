@@ -2375,12 +2375,43 @@ void VMEngine::execute(CallFrame entryFrame) {
                     _state.setExecState(ExecState::Halted);
                     break;
                 }
-                const auto newHandle = bufferManager.createFromBuffer(srcHandle, byteOffset, *byteSize);
+                // HostCompile allocates dynamic scratch buffers with placeholder minimal sizes that only become
+                // known at runtime once the actual tile extents are resolved. Grow the backing allocation here
+                // (preserving existing bytes) rather than failing, since the metadata shape at allocation time is
+                // not a hard bound for these scratch buffers.
+                auto subviewSourceHandle = srcHandle;
+                auto& subviewSourceBuffer = bufferManager.getBuffer(srcHandle);
+                if (byteOffset > subviewSourceBuffer.getSize() || *byteSize > subviewSourceBuffer.getSize() - byteOffset) {
+                    const uint64_t requiredSize = byteOffset + *byteSize;
+                    if (requiredSize < byteOffset) {
+                        NPU_VM_LOG_ERROR("buffer.subview grown source size overflows: byteOffset={}, byteSize={}",
+                                         byteOffset,
+                                         *byteSize);
+                        _state.setExecState(ExecState::Halted);
+                        break;
+                    }
+                    const auto grownHandle =
+                        bufferManager.create(static_cast<size_t>(requiredSize), Permission::ReadWrite,
+                                             /*zeroInitialized=*/true);
+                    auto& grownBuffer = bufferManager.getBuffer(grownHandle);
+                    const size_t copySize = std::min(subviewSourceBuffer.getSize(), grownBuffer.getSize());
+                    if (copySize != 0) {
+                        grownBuffer.writeData(0, subviewSourceBuffer.getData(), copySize);
+                    }
+                    bufferMetadata.emplace(grownHandle, srcIt->second);
+                    subviewSourceHandle = grownHandle;
+                    NPU_VM_LOG_WARN("buffer.subview grew source handle {} to {} bytes (byteOffset={}, viewByteSize={})",
+                                    srcHandle,
+                                    requiredSize,
+                                    byteOffset,
+                                    *byteSize);
+                }
+                const auto newHandle = bufferManager.createFromBuffer(subviewSourceHandle, byteOffset, *byteSize);
                 bufferMetadata.emplace(newHandle, std::move(newMeta));
                 frame.setReg(dstReg, static_cast<int64_t>(newHandle));
                 NPU_VM_LOG_DEBUG("  buffer.subview -> handle {}, (source handle {}, byteOffset {}, byteSize {})",
                                  newHandle,
-                                 srcHandle,
+                                 subviewSourceHandle,
                                  byteOffset,
                                  *byteSize);
             } catch (const std::exception& e) {

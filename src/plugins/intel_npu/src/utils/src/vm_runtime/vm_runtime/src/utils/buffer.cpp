@@ -287,6 +287,11 @@ void intel_npu::vm::BufferManager::resize(intel_npu::vm::BufferHandle handle, si
         return;
     }
 
+    // Growing a handle while keeping its numeric value unchanged is what lets every alias of that handle
+    // (any register, or a derived view already carved via createFromBuffer) observe the larger buffer without
+    // this function knowing where those aliases live. The three cases below all preserve handle identity;
+    // they differ only in where the replacement bytes come from and whether the old storage is ours to free.
+    bool growingExternalInPlace = false;
     if (buffer.getOwnership() != Ownership::Owned) {
         // Derived (subview) buffer: it has no storage of its own, so growing it means widening the view onto
         // its parent's backing, after recursively ensuring the parent (and its own ancestors, if any) has room.
@@ -294,23 +299,33 @@ void intel_npu::vm::BufferManager::resize(intel_npu::vm::BufferHandle handle, si
         // descendant's _data pointer (including this one), so buffer._data is already correct by the time we
         // get here -- only this view's _size needs to grow.
         BufferHandle parentHandle{};
-        if (!findParentHandle(handle, parentHandle)) {
-            throw std::out_of_range("Only owned or derived buffers can be resized");
+        if (findParentHandle(handle, parentHandle)) {
+            auto& parentBuffer = this->getBuffer(parentHandle);
+            const auto offsetWithinParent = static_cast<uint64_t>(buffer.rawData() - parentBuffer.rawData());
+            uint64_t requiredParentSize = size;
+            if (!checkedAddProduct(offsetWithinParent, 1, requiredParentSize)) {
+                throw std::overflow_error("Buffer resize required size overflows");
+            }
+            if (parentBuffer.getSize() < requiredParentSize) {
+                resize(parentHandle, static_cast<size_t>(requiredParentSize));
+            }
+            buffer._size = size;
+            return;
         }
-        auto& parentBuffer = this->getBuffer(parentHandle);
-        const auto offsetWithinParent = static_cast<uint64_t>(buffer.rawData() - parentBuffer.rawData());
-        uint64_t requiredParentSize = size;
-        if (!checkedAddProduct(offsetWithinParent, 1, requiredParentSize)) {
-            throw std::overflow_error("Buffer resize required size overflows");
-        }
-        if (parentBuffer.getSize() < requiredParentSize) {
-            resize(parentHandle, static_cast<size_t>(requiredParentSize));
-        }
-        buffer._size = size;
-        return;
+        // No parent: this is external/foreign memory registered via createFromMemory (e.g. a user-supplied
+        // input/output tensor). The caller's memory genuinely cannot be reallocated, but the handle itself can
+        // still be transplanted onto a fresh VM-owned allocation in place, preserving its numeric identity.
+        // The original external bytes are copied in below; the original pointer is left untouched and must NOT
+        // be freed, since the VM never allocated it. From this point on the handle behaves like any other
+        // owned buffer (including being freed on deleteBuffer/recycle/teardown).
+        growingExternalInPlace = true;
     }
 
-    if (size > _maximumMemorySize || oldSize > _maximumMemorySize - (size - oldSize)) {
+    if (growingExternalInPlace) {
+        if (size > _maximumMemorySize || _currentMemorySize > _maximumMemorySize - size) {
+            throw std::bad_alloc();
+        }
+    } else if (size > _maximumMemorySize || oldSize > _maximumMemorySize - (size - oldSize)) {
         throw std::bad_alloc();
     }
 
@@ -325,10 +340,15 @@ void intel_npu::vm::BufferManager::resize(intel_npu::vm::BufferHandle handle, si
     collectDescendants(handle, descendants);
 
     uint8_t* const oldData = buffer.rawData();
-    _allocator.deallocate(Block{oldData, oldSize});
+    if (!growingExternalInPlace) {
+        _allocator.deallocate(Block{oldData, oldSize});
+    }
 
     buffer._data = newBlock.ptr;
     buffer._size = newBlock.size;
+    if (growingExternalInPlace) {
+        buffer._ownership = Ownership::Owned;
+    }
 
     for (const auto derivedHandle : descendants) {
         auto derivedItBuffer = _buffers.find(derivedHandle);
@@ -341,5 +361,7 @@ void intel_npu::vm::BufferManager::resize(intel_npu::vm::BufferHandle handle, si
         derivedBuffer._data = std::next(newBlock.ptr, offset);
     }
 
-    _currentMemorySize = _currentMemorySize - oldSize + size;
+    // External memory was never counted against the budget (createFromMemory does not charge it), so the full
+    // new size is added rather than the owned-growth delta.
+    _currentMemorySize = growingExternalInPlace ? _currentMemorySize + size : _currentMemorySize - oldSize + size;
 }

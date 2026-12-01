@@ -15,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <new>
 #include <numeric>
 #include <stdexcept>
@@ -193,6 +194,40 @@ TEST_F(VirtualMachineBufferManagerTest, CreateFromMemoryDoesNotContributeToMemor
     std::array<uint8_t, DEFAULT_MAX_MEMORY * 2> externalData = {};
     manager.createFromMemory(externalData.data(), externalData.size(), Permission::Read);
     EXPECT_NO_THROW(manager.create(DEFAULT_MAX_MEMORY));
+}
+
+// External (createFromMemory) buffers have no VM-owned ancestor, so resize() cannot reallocate the caller's real
+// memory. Instead it transplants the handle onto a fresh VM-owned allocation in place, preserving the handle's
+// numeric value so every existing alias of it keeps working unmodified, copies the external bytes in, and leaves
+// the original external pointer untouched (never freed, since the VM never allocated it).
+TEST_F(VirtualMachineBufferManagerTest, ResizeGrowsExternalMemoryInPlacePreservingHandle) {
+    std::array<uint8_t, 4> external = {0xDE, 0xAD, 0xBE, 0xEF};
+    const auto handle = manager.createFromMemory(external.data(), external.size(), Permission::Read);
+
+    manager.resize(handle, 8);
+
+    // Same handle value: any pre-existing alias of `handle` observes the grown buffer without being updated.
+    ASSERT_TRUE(manager.exists(handle));
+    auto& buf = manager.getBuffer(handle);
+    EXPECT_EQ(buf.getSize(), 8u);
+    EXPECT_EQ(buf.getOwnership(), Ownership::Owned);
+    // The original external bytes were preserved, but storage is no longer the caller's array.
+    EXPECT_NE(buf.getData(), external.data());
+    EXPECT_EQ(std::memcmp(buf.getData(), external.data(), external.size()), 0);
+    // The original external array is untouched (was never freed or written through).
+    EXPECT_EQ(external[0], 0xDE);
+
+    // Grown external memory now counts against the budget like any owned buffer.
+    EXPECT_THROW(manager.create(DEFAULT_MAX_MEMORY), std::bad_alloc);
+
+    // Having become an owned buffer, it can be grown again via the ordinary owned-reallocate path.
+    EXPECT_NO_THROW(manager.resize(handle, 16));
+    EXPECT_EQ(manager.getBuffer(handle).getSize(), 16u);
+}
+
+TEST_F(VirtualMachineBufferManagerTest, ResizeToSmallerSizeThrows) {
+    const auto handle = manager.create(/*size=*/64);
+    EXPECT_THROW(manager.resize(handle, 32), std::out_of_range);
 }
 
 TEST_F(VirtualMachineBufferManagerTest, CreateFromBuffer) {

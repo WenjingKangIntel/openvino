@@ -179,12 +179,13 @@ public:
     // monotonic, so stale handles are not reused.
     void recycle() noexcept;
 
-    // Grows a buffer in place by handle while preserving handle identity, for either an owned buffer or a
-    // derived (createFromBuffer) view onto one. Owned buffers are reallocated and every transitive descendant
-    // view is re-based onto the new backing; a derived view is simply widened after its nearest owned ancestor
-    // is (recursively) grown enough to cover it.
-    // Throws std::out_of_range if the handle has no owned ancestor (e.g. external memory) or the new size is
-    // smaller than the current size.
+    // Grows a buffer in place by handle while preserving handle identity, for an owned buffer, a derived
+    // (createFromBuffer) view onto one, or external/foreign memory registered via createFromMemory. In every
+    // case the handle's numeric value is unchanged, so any existing alias of it (another register, or a
+    // derived view already carved via createFromBuffer) transparently observes the grown buffer. For external
+    // memory the caller's bytes are copied into a new VM-owned allocation (the original pointer is left
+    // untouched, never freed) and the handle is thereafter treated as an owned buffer.
+    // Throws std::out_of_range if the new size is smaller than the current size.
     void resize(BufferHandle handle, size_t size);
 
     size_t getCurrentMemorySize() const;

@@ -650,20 +650,17 @@ TEST_F(VirtualMachineInstructionTest, BufferSubviewGrowsUndersizedDerivedSourceB
 }
 
 // A memref parameter's backing buffer is external (foreign) memory registered via createFromMemory: it has no
-// VM-owned ancestor, so buffer.subview cannot grow it in place like an owned buffer.create handle. Instead it
-// mints a new VM-owned handle, copies the existing bytes in, and repoints the SOURCE register itself (not just the
-// subview's own destination register) so every later use of that value -- including a second, independent
-// buffer.subview over the same register -- observes the grown handle rather than the stale, undersized external
-// one. This matters because VM registers are the only way later bytecode can discover that a handle changed: a
-// loop-carried or repeatedly-read source register must see the grown handle on every subsequent use, not just the
-// specific instruction that triggered the growth.
+// VM-owned ancestor, and the caller's real memory genuinely cannot be reallocated. buffer.subview's growth path
+// (via BufferManager::resize()) handles this by transplanting the handle onto a fresh VM-owned allocation while
+// preserving the handle's numeric value, so every alias of that handle -- any register that already holds it, not
+// just the one named as this instruction's source operand -- transparently observes the grown buffer on its next
+// use. No register repointing is needed, unlike an approach that mints an entirely new handle.
 //
 // This test deliberately allocates the output memref's real backing storage smaller (1 element) than what the
 // bytecode below subviews out of it (3 elements), forcing growth, then takes a second, overlapping subview over the
-// very same source register. If the register had not been repointed after the first growth, the second subview
-// would regrow from the still-undersized, still-zeroed external buffer and silently lose the value written through
-// the first subview's view.
-TEST_F(VirtualMachineInstructionTest, BufferSubviewGrowsExternalMemrefAndRepointsSourceRegister) {
+// same source register. The second subview must observe the already-grown buffer (same handle, larger backing) and
+// must not discard the value stored by the first subview's view.
+TEST_F(VirtualMachineInstructionTest, BufferSubviewGrowsExternalMemrefInPlace) {
     const auto i64 = getInt64Type();
 
     constexpr int16_t kElemI64TypeIndex = 0;
@@ -723,15 +720,15 @@ TEST_F(VirtualMachineInstructionTest, BufferSubviewGrowsExternalMemrefAndRepoint
                                                                  /*shape=*/kScratchShapeReg,
                                                                  /*strides=*/kScratchStrideReg})
                             // Requests the full [0, 3) range of a memref whose real backing is only 1 element:
-                            // forces growth. Must mint a new handle and repoint kGrowParamReg to it.
+                            // forces growth of kGrowParamReg's handle in place.
                             .instruction(OpCode::BUFFER_SUBVIEW, {kView1Reg, kGrowParamReg, /*rank=*/1,
                                                                   /*offsets=*/kOffsetReg,
                                                                   /*sizes=*/kSizeReg,
                                                                   /*strides=*/kStrideReg})
                             .instruction(OpCode::BUFFER_STORE,
                                          {kView1Reg, kValueReg, /*rank=*/1, /*indices=*/kStoreIndexReg})
-                            // Same source register, same full range: must observe the already-grown handle and not
-                            // regrow (which would otherwise discard the value stored above).
+                            // Same source register, same full range: must observe the already-grown buffer (same
+                            // handle value) and not regrow (which would otherwise discard the value stored above).
                             .instruction(OpCode::BUFFER_SUBVIEW, {kView2Reg, kGrowParamReg, /*rank=*/1,
                                                                   /*offsets=*/kOffsetReg,
                                                                   /*sizes=*/kSizeReg,

@@ -43,36 +43,29 @@ void ZeroDynamicInferRequest::sync_zero_tensor_with_graph(const ZeroInferRequest
         const auto originalShape =
             levelZeroTensor != nullptr ? std::make_optional(levelZeroTensor->get_shape()) : std::nullopt;
 
-        const auto& descriptor =
-            foundPort.is_input() ? _metadata.inputs.at(foundPort.idx) : _metadata.outputs.at(foundPort.idx);
-        const bool keepMaxShape = descriptor.relatedDescriptorIndex.has_value();
+        try {
+            _logger.debug("sync_zero_tensor_with_graph - create zero tensor");
+            OV_ITT_TASK_NEXT(ZERO_SET_TENSOR, "create zero tensor");
+            // Try to use the user tensor directly if its underlying data is already allocated in the same Level Zero
+            // context.
+            levelZeroTensor = std::make_shared<ZeroTensor>(_initStructs, tensor);
+        } catch (const ZeroMemException& exception) {
+            _logger.debug("sync_zero_tensor_with_graph - exception caught while trying to create a Level Zero tensor "
+                          "from the user tensor: %s",
+                          exception.what());
 
-        if (keepMaxShape) {
-            if (levelZeroTensor == nullptr || !levelZeroTensor->can_be_reused()) {
+            // Check if the current Level Zero tensor was previously shared with the user. If so, it cannot be reused;
+            // allocate a new tensor to back up the user tensor (which cannot be imported or used directly).
+            if (levelZeroTensor == nullptr || !levelZeroTensor->can_be_reused() ||
+                (levelZeroTensor != nullptr && (levelZeroTensor->get_byte_size() < tensor->get_byte_size()))) {
+                _logger.debug("sync_zero_tensor_with_graph - allocate locally L0 tensor");
+                OV_ITT_TASK_NEXT(ZERO_SET_TENSOR, "allocate tensor");
+
                 levelZeroTensor = allocate_tensor(foundPort.idx, foundPort.is_input());
-            }
-        } else {
-            try {
-                _logger.debug("sync_zero_tensor_with_graph - create zero tensor");
-                OV_ITT_TASK_NEXT(ZERO_SET_TENSOR, "create zero tensor");
-                levelZeroTensor = std::make_shared<ZeroTensor>(_initStructs, tensor);
-            } catch (const ZeroMemException& exception) {
-                _logger.debug(
-                    "sync_zero_tensor_with_graph - exception caught while trying to create a Level Zero tensor "
-                    "from the user tensor: %s",
-                    exception.what());
-
-                if (levelZeroTensor == nullptr || !levelZeroTensor->can_be_reused() ||
-                    levelZeroTensor->get_byte_size() < tensor->get_byte_size()) {
-                    _logger.debug("sync_zero_tensor_with_graph - allocate locally L0 tensor");
-                    OV_ITT_TASK_NEXT(ZERO_SET_TENSOR, "allocate tensor");
-                    levelZeroTensor = allocate_tensor(foundPort.idx, foundPort.is_input());
-                } else {
-                    _logger.debug(
-                        "sync_zero_tensor_with_graph - reusing the level zero tensor since it is not shared with "
-                        "the user, and old L0 tensor is large enough");
-                    levelZeroTensor->set_shape(tensor->get_shape());
-                }
+            } else {
+                _logger.debug("sync_zero_tensor_with_graph - reusing the level zero tensor since it is not shared with "
+                              "the user, and old L0 tensor is large enough");
+                levelZeroTensor->set_shape(tensor->get_shape());
             }
         }
 
@@ -126,7 +119,7 @@ void ZeroDynamicInferRequest::sync_zero_tensors_with_graph(const ZeroInferReques
 
     if (levelZeroTensor == nullptr || !levelZeroTensor->can_be_reused()) {
         levelZeroTensor = allocate_tensor(foundPort.idx, INPUT);
-    } else if (!_metadata.inputs.at(foundPort.idx).relatedDescriptorIndex.has_value()) {
+    } else {
         levelZeroTensor->set_shape(batchedShape);
     }
 
@@ -145,54 +138,33 @@ void ZeroDynamicInferRequest::sync_zero_tensors_with_graph(const ZeroInferReques
     _isTensorChanged = _isTensorChanged || !_pipelineIsCreated || inputShapeChanged;
 }
 
-namespace {
-
-ov::Shape getInitialDynamicTensorShape(const intel_npu::IODescriptor& descriptor,
-                                       const ov::SoPtr<ov::ITensor>& userTensor) {
-    if (descriptor.relatedDescriptorIndex.has_value()) {
-        return descriptor.shapeFromCompiler.get_max_shape();
-    }
-
-    if (userTensor != nullptr) {
-        return userTensor->get_shape();
-    }
-
-    if (descriptor.shapeFromIRModel.has_value() && descriptor.shapeFromIRModel->is_static()) {
-        return descriptor.shapeFromIRModel->get_shape();
-    }
-
-    // No user tensor was provided for a dynamic tensor: allocate at the compiler-reported maximum shape rather
-    // than a minimum/clamped shape. The compiled graph's bytecode can assume a minimum spatial extent (e.g. a
-    // convolution kernel window or a loop trip count) that a clamped minimum shape does not guarantee, which can
-    // crash during shape prediction (buffer.subview) or actual inference (scf.for backtracking assertions).
-    return descriptor.shapeFromCompiler.get_max_shape();
-}
-
-}  // namespace
-
 std::shared_ptr<ZeroTensor> ZeroDynamicInferRequest::allocate_tensor(const size_t index,
                                                                      const bool isInput,
                                                                      const std::optional<std::size_t>&) const {
     IODescriptor descriptor = isInput ? _metadata.inputs.at(index) : _metadata.outputs.at(index);
-    const auto userTensor = isInput ? get_user_input(index) : _userOutputTensors.at(index);
+    // Create new IODescriptor based on user input|output and descriptor
+    if (isInput && get_user_input(index) != nullptr) {
+        _logger.debug("allocate_tensor - update input descriptor with shape from user input: %s instead of %s",
+                      get_user_input(index)->get_shape().to_string().c_str(),
+                      descriptor.shapeFromCompiler.to_string().c_str());
+        descriptor.shapeFromCompiler = get_user_input(index)->get_shape();
+    } else if (!isInput && _userOutputTensors.at(index) != nullptr) {
+        _logger.debug("allocate_tensor - update output descriptor with shape from user output: %s instead of %s",
+                      _userOutputTensors.at(index)->get_shape().to_string().c_str(),
+                      descriptor.shapeFromCompiler.to_string().c_str());
+        descriptor.shapeFromCompiler = _userOutputTensors.at(index)->get_shape();
+    }
 
     check_network_precision(descriptor.precision);
 
-    ov::Shape allocatedTensorShape = getInitialDynamicTensorShape(descriptor, userTensor);
+    ov::Shape allocatedTensorShape = descriptor.shapeFromCompiler.get_max_shape();
 
-    if (isInput && is_batched_input(index) && !descriptor.relatedDescriptorIndex.has_value()) {
-        const auto& batchedInputs = get_user_inputs(index);
-        if (!batchedInputs.empty()) {
-            allocatedTensorShape[utils::BATCH_AXIS] = batchedInputs.size();
-        }
+    if (isInput && is_batched_input(index)) {
+        allocatedTensorShape[utils::BATCH_AXIS] = get_user_inputs(index).size();
     }
 
     auto tensor =
-        std::make_shared<ZeroTensor>(_initStructs,
-                                     descriptor.precision,
-                                     allocatedTensorShape,
-                                     isInput,
-                                     isInput || descriptor.relatedDescriptorIndex.has_value() || userTensor != nullptr);
+        std::make_shared<ZeroTensor>(_initStructs, descriptor.precision, allocatedTensorShape, isInput, isInput);
 
     if (isInput) {
         if (get_user_input(index) == nullptr) {
@@ -218,10 +190,9 @@ void ZeroDynamicInferRequest::infer_async() {
             return !output.shapeFromIRModel.has_value() || output.shapeFromIRModel->is_dynamic();
         });
     // Only outputs known to be static in IR metadata can skip the optional VM output_shape entrypoint.
-    if (requiresOutputShapePrediction && (_predictedShapes.empty() || _isTensorChanged)) {
+    if (requiresOutputShapePrediction) {
         // Predict dynamic output shapes and validate user output tensors; prepare_outputs() then resizes the Level
-        // Zero output buffers to the predicted shapes. _predictedShapes is empty before the first inference, even
-        // when no set_tensor() call marked the request as changed.
+        // Zero output buffers to the predicted shapes.
         predict_output_shapes(_predictedShapes);
         check_tensor_and_predicted_shapes(_predictedShapes);
     }
@@ -239,7 +210,7 @@ void ZeroDynamicInferRequest::predict_output_shapes(std::vector<ov::Shape>& pred
     // MemRef packing is done inside the pipeline layer.
     predictedShapes.clear();
 
-    if (_graph->get_handle() != nullptr) {
+    if (_graph->get_handle() != nullptr && _isTensorChanged) {
         std::vector<std::shared_ptr<ov::ITensor>> inputTensors(_metadata.inputs.size());
         std::vector<std::shared_ptr<ov::ITensor>> outputTensors(_metadata.outputs.size());
 
@@ -254,9 +225,7 @@ void ZeroDynamicInferRequest::predict_output_shapes(std::vector<ov::Shape>& pred
                 // If userTensor is set, use userTensor to update memref handle in prediction
                 inputTensors[i] = userTensor._ptr;
             } else {
-                // If userTensor is not set, use levelZeroTensor. getInitialDynamicTensorShape() already allocates
-                // this tensor at the compiler max shape for dynamic descriptors, so it is a safe, consistent size
-                // to both predict against and later execute the real inference with.
+                // If userTensor is not set, use levelZeroTensor
                 inputTensors[i] = get_level_zero_input(i);
             }
         }
@@ -328,7 +297,7 @@ void ZeroDynamicInferRequest::check_tensor_and_predicted_shapes(const std::vecto
 void ZeroDynamicInferRequest::prepare_outputs() {
     OV_ITT_TASK_CHAIN(ZERO_INFER, itt::domains::LevelZeroBackend, "infer_async", "prepare_outputs");
     // Resize outputs to the predicted shapes only when a tensor change triggered a fresh prediction.
-    const bool reshapeToPredicted = !_predictedShapes.empty();
+    const bool reshapeToPredicted = !_predictedShapes.empty() && _isTensorChanged;
 
     for (size_t outputIndex = 0; outputIndex < _levelZeroOutputTensors.size(); ++outputIndex) {
         auto& levelZeroTensor = _levelZeroOutputTensors.at(outputIndex);
@@ -337,7 +306,7 @@ void ZeroDynamicInferRequest::prepare_outputs() {
         bool graphArgsNeedUpdate = false;
 
         // Resize before allocating so plugin-owned outputs are allocated directly at the predicted runtime shape.
-        if (reshapeToPredicted && !_metadata.outputs.at(outputIndex).relatedDescriptorIndex.has_value()) {
+        if (reshapeToPredicted) {
             const ov::Shape& predictedShape = _predictedShapes[outputIndex];
             if (levelZeroTensor->get_shape() != predictedShape) {
                 _logger.info("prepare_outputs - reshape output tensor %zu from %s to predicted shape %s",

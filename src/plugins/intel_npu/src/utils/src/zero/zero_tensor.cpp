@@ -46,6 +46,11 @@ ZeroTensor::ZeroTensor(const std::shared_ptr<ZeroInitStructsHolder>& init_struct
 
     _bytes_capacity = get_byte_size();
 
+    _logger.info("ZeroTensor::ZeroTensor - allocating shape=%s bytes=%zu is_input=%d",
+                _shape.to_string().c_str(),
+                byte_size.value(),
+                is_input);
+
     _mem_ref = zero_mem::allocate_memory(_init_structs, byte_size.value(), utils::STANDARD_PAGE_SIZE, _is_input);
     auto data = _mem_ref->data();
     OPENVINO_ASSERT(byte_size.value() == 0 || data != nullptr, "Failed to allocate zero memory");
@@ -179,9 +184,17 @@ void ZeroTensor::set_shape(ov::Shape new_shape) {
         return;
     }
 
+    const ov::Shape oldShape = _shape;
     _shape = std::move(new_shape);
 
     if (get_byte_size() > _bytes_capacity) {
+        _logger.info("ZeroTensor::set_shape - reshape %s -> %s, capacity=%zu, requested=%zu, is_input=%d",
+                    oldShape.to_string().c_str(),
+                    _shape.to_string().c_str(),
+                    _bytes_capacity,
+                    get_byte_size(),
+                    _is_input);
+
         OPENVINO_ASSERT(_init_structs->getMutableCommandListExtVersion() >= ZE_MAKE_VERSION(1, 0),
                         "Re-shaping the tensor with a larger shape is not available using this driver version. "
                         "Please update the driver to the latest version.");

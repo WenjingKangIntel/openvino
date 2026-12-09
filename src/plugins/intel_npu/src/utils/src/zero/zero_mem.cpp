@@ -4,11 +4,20 @@
 
 #include "intel_npu/utils/zero/zero_mem.hpp"
 
+#include <atomic>
+
 #include "intel_npu/utils/utils.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 
 namespace intel_npu {
+
+namespace {
+// Diagnostics only: running total of host memory currently committed via zeMemAllocHost across all ZeroMem
+// instances (all contexts). Lets the logs show how much memory was already allocated right before a
+// ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY failure.
+std::atomic<size_t> g_total_zero_host_bytes{0};
+}  // namespace
 
 ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                  const size_t bytes,
@@ -22,12 +31,27 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
         zero_memory_flag = ZE_HOST_MEM_ALLOC_FLAG_BIAS_WRITE_COMBINED;
     }
 
+    _logger.info("zeMemAllocHost - requesting bytes=%zu rounded=%zu alignment=%zu is_input=%d "
+                "total_allocated_before=%zu",
+                bytes,
+                _size,
+                alignment,
+                is_input,
+                g_total_zero_host_bytes.load());
+
     ze_host_mem_alloc_desc_t desc = {ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, zero_memory_flag};
     THROW_ON_FAIL_FOR_LEVELZERO("zeMemAllocHost",
                                 zeMemAllocHost(_init_structs->getContext(), &desc, _size, alignment, &_ptr));
 
     _id = zeroUtils::get_l0_context_memory_allocation_id(_init_structs->getContext(), _ptr);
     OPENVINO_ASSERT(_id != 0, "Failed to get memory allocation id of the allocated memory");
+
+    g_total_zero_host_bytes += _size;
+    _logger.info("zeMemAllocHost - allocated id=%llu ptr=%p size=%zu total_allocated_after=%zu",
+                _id,
+                _ptr,
+                _size,
+                g_total_zero_host_bytes.load());
 }
 
 ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
@@ -113,6 +137,12 @@ uint64_t ZeroMem::id() {
 }
 
 ZeroMem::~ZeroMem() {
+    g_total_zero_host_bytes -= _size;
+    _logger.info("~ZeroMem - freeing id=%llu size=%zu total_allocated_after=%zu",
+                _id,
+                _size,
+                g_total_zero_host_bytes.load());
+
     auto ze_context = _init_structs->getContext();
     if (ze_context == nullptr) {
         _logger.warning("Context is null while trying to free memory with id %llu. Memory might be already freed.",

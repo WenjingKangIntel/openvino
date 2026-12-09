@@ -163,6 +163,11 @@ std::shared_ptr<ZeroTensor> ZeroDynamicInferRequest::allocate_tensor(const size_
         allocatedTensorShape[utils::BATCH_AXIS] = get_user_inputs(index).size();
     }
 
+    _logger.info("allocate_tensor - index=%zu isInput=%d allocating at shape=%s",
+                index,
+                isInput,
+                allocatedTensorShape.to_string().c_str());
+
     auto tensor = std::make_shared<ZeroTensor>(_initStructs, descriptor.precision, allocatedTensorShape, isInput);
 
     if (isInput) {
@@ -306,6 +311,9 @@ void ZeroDynamicInferRequest::prepare_outputs() {
 
         // Ensure the output buffer is allocated (former base prepare_outputs behavior).
         if (levelZeroTensor->data() == nullptr) {
+            _logger.info("prepare_outputs - output tensor %zu has no data yet, shape=%s, allocating",
+                        outputIndex,
+                        levelZeroTensor->get_shape().to_string().c_str());
             levelZeroTensor->allocate_data();
             graphArgsNeedUpdate = true;
         }

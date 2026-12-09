@@ -11,6 +11,27 @@
 
 using namespace intel_npu;
 
+namespace {
+// Builds a conservative placeholder shape for an output that has neither a user-provided tensor nor a
+// predicted shape yet (i.e. the very first, pre-prediction allocation of that output). Static dimensions
+// keep their known size, dynamic dimensions collapse to 1 instead of the compiler's absolute maximum
+// (e.g. a dynamic detection-count dimension bounded by 99 would otherwise force an immediate allocation
+// at the full 99x size). The buffer is resized to the real predicted shape in prepare_outputs() before the
+// first infer_async() call ever reads it, so the placeholder's shape/address are never consumed.
+ov::Shape get_output_placeholder_shape(const ov::PartialShape& shapeFromCompiler) {
+    if (shapeFromCompiler.rank().is_dynamic()) {
+        return shapeFromCompiler.get_max_shape();
+    }
+
+    ov::Shape shape;
+    shape.reserve(shapeFromCompiler.size());
+    for (const auto& dim : shapeFromCompiler) {
+        shape.push_back(dim.is_static() ? static_cast<size_t>(dim.get_length()) : 1);
+    }
+    return shape;
+}
+}  // namespace
+
 ZeroDynamicInferRequest::ZeroDynamicInferRequest(const std::shared_ptr<ZeroInitStructsHolder>& initStructs,
                                                  const std::shared_ptr<const ICompiledModel>& compiledModel,
                                                  const Config& config)
@@ -168,7 +189,16 @@ std::shared_ptr<ZeroTensor> ZeroDynamicInferRequest::allocate_tensor(const size_
 
     check_network_precision(descriptor.precision);
 
-    ov::Shape allocatedTensorShape = descriptor.shapeFromCompiler.get_max_shape();
+    ov::Shape allocatedTensorShape;
+    if (!isInput && _userOutputTensors.at(index) == nullptr && descriptor.shapeFromCompiler.is_dynamic()) {
+        // No user tensor and no prediction exists yet for this output: this is the very first allocation,
+        // happening before infer_async() ever runs. Avoid eagerly committing the compiler's absolute
+        // maximum shape; use a small placeholder instead and let prepare_outputs() grow it once the real
+        // shape is predicted.
+        allocatedTensorShape = get_output_placeholder_shape(descriptor.shapeFromCompiler);
+    } else {
+        allocatedTensorShape = descriptor.shapeFromCompiler.get_max_shape();
+    }
 
     if (isInput && is_batched_input(index)) {
         allocatedTensorShape[utils::BATCH_AXIS] = get_user_inputs(index).size();

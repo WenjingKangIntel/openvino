@@ -150,15 +150,29 @@ namespace {
 ov::Shape getInitialDynamicTensorShape(const intel_npu::IODescriptor& descriptor,
                                        const ov::SoPtr<ov::ITensor>& userTensor) {
     if (descriptor.relatedDescriptorIndex.has_value()) {
-        return descriptor.shapeFromCompiler.get_max_shape();
+        const auto& maxShape = descriptor.shapeFromCompiler.get_max_shape();
+        Logger::global().debug(
+            "getInitialDynamicTensorShape - related descriptor present, using compiler max shape %s",
+            maxShape.to_string().c_str());
+        return maxShape;
     }
 
     if (userTensor != nullptr) {
-        return userTensor->get_shape();
+        const auto& shape = userTensor->get_shape();
+        Logger::global().debug("getInitialDynamicTensorShape - using user tensor shape %s instead of compiler max "
+                               "shape %s",
+                               shape.to_string().c_str(),
+                               descriptor.shapeFromCompiler.get_max_shape().to_string().c_str());
+        return shape;
     }
 
     if (descriptor.shapeFromIRModel.has_value() && descriptor.shapeFromIRModel->is_static()) {
-        return descriptor.shapeFromIRModel->get_shape();
+        const auto& irShape = descriptor.shapeFromIRModel->get_shape();
+        Logger::global().debug(
+            "getInitialDynamicTensorShape - using static IR shape %s instead of compiler max shape %s",
+            irShape.to_string().c_str(),
+            descriptor.shapeFromCompiler.get_max_shape().to_string().c_str());
+        return irShape;
     }
 
     // No user tensor was provided for a dynamic tensor: declare the compiler-reported maximum shape rather than a
@@ -167,7 +181,11 @@ ov::Shape getInitialDynamicTensorShape(const intel_npu::IODescriptor& descriptor
     // shape prediction (buffer.subview) or actual inference (scf.for backtracking assertions). allocate_tensor()
     // uses ZeroTensor::create_lazy() for the output case so this large declared shape does not force an eager host
     // allocation.
-    return descriptor.shapeFromCompiler.get_max_shape();
+    const auto& maxShape = descriptor.shapeFromCompiler.get_max_shape();
+    Logger::global().debug("getInitialDynamicTensorShape - no user tensor and no static IR shape, falling back to "
+                           "compiler max shape %s",
+                           maxShape.to_string().c_str());
+    return maxShape;
 }
 
 }  // namespace

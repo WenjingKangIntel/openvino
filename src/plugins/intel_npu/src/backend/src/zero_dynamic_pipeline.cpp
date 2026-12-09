@@ -379,19 +379,6 @@ std::vector<ov::Shape> DynamicPipeline::predict_output_shapes(
     std::vector<MemRefType> inputsMemRefs = buildMemRefs(inputTensors, metadata.inputs);
     std::vector<MemRefType> outputsMemRefs = buildMemRefs(outputTensors, metadata.outputs);
 
-    for (size_t i = 0; i < outputsMemRefs.size(); ++i) {
-        ov::Shape declaredShape;
-        declaredShape.reserve(static_cast<size_t>(outputsMemRefs[i]._dimsCount));
-        for (int64_t j = 0; j < outputsMemRefs[i]._dimsCount; ++j) {
-            declaredShape.push_back(static_cast<size_t>(outputsMemRefs[i]._sizes[j]));
-        }
-        _logger.info("predict_output_shapes - output %zu declared shape before prediction call: %s (tensor==nullptr: "
-                    "%d)",
-                    i,
-                    declaredShape.to_string().c_str(),
-                    outputTensors.at(i) == nullptr);
-    }
-
     // Snapshot the pre-prediction (input-derived) output shapes to detect shape changes after prediction.
     const std::vector<MemRefType> originalOutputMemRefs(outputsMemRefs);
 
@@ -470,13 +457,6 @@ std::vector<ov::Shape> DynamicPipeline::predict_output_shapes(
                           predictedShapes[i].to_string().c_str());
         }
     }
-
-    for (size_t i = 0; i < predictedShapes.size(); ++i) {
-        _logger.info("predict_output_shapes - output %zu predicted shape after call: %s",
-                    i,
-                    predictedShapes[i].to_string().c_str());
-    }
-
     return predictedShapes;
 }
 

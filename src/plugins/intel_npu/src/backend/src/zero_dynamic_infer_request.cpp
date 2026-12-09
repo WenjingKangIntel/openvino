@@ -142,6 +142,15 @@ std::shared_ptr<ZeroTensor> ZeroDynamicInferRequest::allocate_tensor(const size_
                                                                      const bool isInput,
                                                                      const std::optional<std::size_t>&) const {
     IODescriptor descriptor = isInput ? _metadata.inputs.at(index) : _metadata.outputs.at(index);
+
+    _logger.info("allocate_tensor - index=%zu isInput=%d get_user_input(index)!=nullptr=%d !isInput=%d "
+                "_userOutputTensors.at(index)!=nullptr=%d",
+                index,
+                isInput,
+                isInput ? get_user_input(index) != nullptr : false,
+                !isInput,
+                !isInput ? _userOutputTensors.at(index) != nullptr : false);
+
     // Create new IODescriptor based on user input|output and descriptor
     if (isInput && get_user_input(index) != nullptr) {
         _logger.debug("allocate_tensor - update input descriptor with shape from user input: %s instead of %s",

@@ -59,6 +59,10 @@ public:
     ov::device::LUID getLUID() const;
     uint32_t getSubDevId() const;
     uint32_t getMaxNumSlices() const;
+    /**
+     * @brief The driver-reported maximum size, in bytes, of a single memory allocation.
+     */
+    uint64_t getMaxMemAllocSize() const;
     ov::device::PCIInfo getPciInfo() const;
     std::map<ov::element::Type, float> getGops() const;
     ov::device::Type getDeviceType() const;

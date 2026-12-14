@@ -20,6 +20,9 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
     // Fail with an actionable message before asking the driver to allocate memory it cannot provide, instead of
     // surfacing an opaque ZE_RESULT_ERROR_OUT_OF_(HOST|DEVICE)_MEMORY once the call has already been made.
     const uint64_t maxAllocSize = _init_structs->getMaxMemAllocSize();
+    const uint64_t totalMemSize = _init_structs->getTotalMemSize();
+    const uint64_t allocMemSize = _init_structs->getAllocMemSize();
+    _logger.debug("ZeroMem::ZeroMem - totalMemSize: %llu bytes, allocMemSize: %llu bytes", totalMemSize, allocMemSize);
     OPENVINO_ASSERT(_size <= maxAllocSize,
                     "Cannot allocate ",
                     _size,
@@ -27,12 +30,9 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                     maxAllocSize,
                     " bytes");
 
-    const uint64_t totalMemSize = _init_structs->getTotalMemSize();
-    const uint64_t allocMemSize = _init_structs->getAllocMemSize();
+
     const uint64_t remainingMemSize = totalMemSize > allocMemSize ? totalMemSize - allocMemSize : 0;
-    _logger.debug("ZeroMem::ZeroMem - totalMemSize: %llu bytes, allocMemSize: %llu bytes",
-                  totalMemSize,
-                  allocMemSize);
+
     OPENVINO_ASSERT(_size <= remainingMemSize,
                     "Cannot allocate ",
                     _size,

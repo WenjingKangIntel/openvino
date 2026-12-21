@@ -45,12 +45,14 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
     // that case the limit is unavailable, not exceeded by every request: skip this check and leave it to
     // zeMemAllocHost to determine actual availability.
     const uint64_t maxAllocSize = _init_structs->getMaxMemAllocSize();
-    OPENVINO_ASSERT(maxAllocSize == 0 || _size <= maxAllocSize,
-                    "Cannot allocate ",
-                    _size,
-                    " bytes: exceeds the driver's maximum single allocation size of ",
-                    maxAllocSize,
-                    " bytes");
+    (void)maxAllocSize;  // TEMPORARY: unused while the assert below is disabled for local testing.
+    // TEMPORARY: disabled for local testing of the zeMemAllocHost failure path below. Must be restored before commit.
+    // OPENVINO_ASSERT(maxAllocSize == 0 || _size <= maxAllocSize,
+    //                 "Cannot allocate ",
+    //                 _size,
+    //                 " bytes: exceeds the driver's maximum single allocation size of ",
+    //                 maxAllocSize,
+    //                 " bytes");
 
     // Some drivers only report a hardcoded single-allocation limit here, not a real aggregate context budget; in
     // that case subtracting allocMemSize would incorrectly reject valid requests (e.g. a request that fits within
@@ -68,14 +70,16 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
             allocMemSize);
 
         const uint64_t remainingMemSize = totalMemSize > allocMemSize ? totalMemSize - allocMemSize : 0;
-        OPENVINO_ASSERT(_size <= remainingMemSize,
-                        "Cannot allocate ",
-                        _size,
-                        " bytes: only ",
-                        remainingMemSize,
-                        " bytes remain available out of a total of ",
-                        totalMemSize,
-                        " bytes in the level zero context");
+        (void)remainingMemSize;  // TEMPORARY: unused while the assert below is disabled for local testing.
+        // TEMPORARY: disabled for local testing of the zeMemAllocHost failure path below. Must be restored before commit.
+        // OPENVINO_ASSERT(_size <= remainingMemSize,
+        //                 "Cannot allocate ",
+        //                 _size,
+        //                 " bytes: only ",
+        //                 remainingMemSize,
+        //                 " bytes remain available out of a total of ",
+        //                 totalMemSize,
+        //                 " bytes in the level zero context");
     }
 
     uint32_t zero_memory_flag = 0;

@@ -398,6 +398,19 @@ TEST_P(ZeroMemPoolTests, ImportMemoryAdjacentToAlreadyImportedAllocation) {
     ::operator delete(block, std::align_val_t(page));
 }
 
+TEST_P(ZeroMemPoolTests, AllocationExceedingHostMemoryThrowsWithRequestedSize) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    // 40 GB is expected to exceed the available host memory on CI/dev machines, so zeMemAllocHost is expected to
+    // fail with ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY. THROW_ON_FAIL_FOR_LEVELZERO must surface the requested
+    // allocation size and alignment in the exception message to make such failures diagnosable.
+    constexpr size_t bytes_to_allocate = 40ull * 1024 * 1024 * 1024;
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(::intel_npu::zero_mem::allocate_memory(init_struct, bytes_to_allocate, 4096),
+                                  ov::Exception,
+                                  "Requested allocation size: " + std::to_string(bytes_to_allocate));
+}
+
 TEST_P(ZeroMemPoolTests, DontDestroyZeroMemoryWhenZeroContextIsDestroyed) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 

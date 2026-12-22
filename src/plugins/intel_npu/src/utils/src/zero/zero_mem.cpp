@@ -39,49 +39,6 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
     : _init_structs(init_structs),
       _logger("ZeHostMem", Logger::global().level()),
       _size(round_up_to_alignment(bytes, alignment)) {
-    // Fail with an actionable message before asking the driver to allocate memory it cannot provide, instead of
-    // surfacing an opaque ZE_RESULT_ERROR_OUT_OF_(HOST|DEVICE)_MEMORY once the call has already been made.
-    // Some drivers report 0 when the underlying RAM query fails, rather than a genuine zero-byte device limit. In
-    // that case the limit is unavailable, not exceeded by every request: skip this check and leave it to
-    // zeMemAllocHost to determine actual availability.
-    const uint64_t maxAllocSize = _init_structs->getMaxMemAllocSize();
-    (void)maxAllocSize;  // TEMPORARY: unused while the assert below is disabled for local testing.
-    // TEMPORARY: disabled for local testing of the zeMemAllocHost failure path below. Must be restored before commit.
-    // OPENVINO_ASSERT(maxAllocSize == 0 || _size <= maxAllocSize,
-    //                 "Cannot allocate ",
-    //                 _size,
-    //                 " bytes: exceeds the driver's maximum single allocation size of ",
-    //                 maxAllocSize,
-    //                 " bytes");
-
-    // Some drivers only report a hardcoded single-allocation limit here, not a real aggregate context budget; in
-    // that case subtracting allocMemSize would incorrectly reject valid requests (e.g. a request that fits within
-    // the limit on its own, submitted after other allocations already consumed part of it), so leave it to
-    // zeMemAllocHost to determine actual availability. Check this first: on such drivers getTotalMemSize() and
-    // getAllocMemSize() would still issue a live driver query whose result is then discarded, so querying them is
-    // skipped entirely rather than risking an allocation failure from a value that is never used.
-    if (_init_structs->isTotalMemSizeAggregateBudget()) {
-        const uint64_t totalMemSize = _init_structs->getTotalMemSize();
-        const uint64_t allocMemSize = _init_structs->getAllocMemSize();
-        _logger.debug(
-            "ZeroMem::ZeroMem - requested size: %zu bytes, totalMemSize: %llu bytes, allocMemSize: %llu bytes",
-            _size,
-            totalMemSize,
-            allocMemSize);
-
-        const uint64_t remainingMemSize = totalMemSize > allocMemSize ? totalMemSize - allocMemSize : 0;
-        (void)remainingMemSize;  // TEMPORARY: unused while the assert below is disabled for local testing.
-        // TEMPORARY: disabled for local testing of the zeMemAllocHost failure path below. Must be restored before commit.
-        // OPENVINO_ASSERT(_size <= remainingMemSize,
-        //                 "Cannot allocate ",
-        //                 _size,
-        //                 " bytes: only ",
-        //                 remainingMemSize,
-        //                 " bytes remain available out of a total of ",
-        //                 totalMemSize,
-        //                 " bytes in the level zero context");
-    }
-
     uint32_t zero_memory_flag = 0;
     if (is_input) {
         zero_memory_flag = ZE_HOST_MEM_ALLOC_FLAG_BIAS_WRITE_COMBINED;
@@ -89,7 +46,12 @@ ZeroMem::ZeroMem(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
 
     ze_host_mem_alloc_desc_t desc = {ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, zero_memory_flag};
     THROW_ON_FAIL_FOR_LEVELZERO("zeMemAllocHost",
-                                zeMemAllocHost(_init_structs->getContext(), &desc, _size, alignment, &_ptr));
+                                zeMemAllocHost(_init_structs->getContext(), &desc, _size, alignment, &_ptr),
+                                ". Requested allocation size: ",
+                                _size,
+                                " bytes, alignment: ",
+                                alignment,
+                                " bytes");
 
     _id = zeroUtils::get_l0_context_memory_allocation_id(_init_structs->getContext(), _ptr);
     OPENVINO_ASSERT(_id != 0, "Failed to get memory allocation id of the allocated memory");
